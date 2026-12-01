@@ -27,6 +27,13 @@ else
     INSTALL_DIR="/opt/usb_hid_deck"
 fi
 
+# Optional local overrides, sourced if present so site policy never has to be
+# patched into this file: /opt/usb_hid_deck/emittr.env (e.g. EMITTR_LOCKDOWN=1).
+if [ -f "${INSTALL_DIR}/emittr.env" ]; then
+    # shellcheck disable=SC1090
+    . "${INSTALL_DIR}/emittr.env" 2>/dev/null || true
+fi
+
 # Detect Python interpreter
 find_python() {
     if [ -x "/opt/tactical_venv/bin/python3" ]; then
@@ -166,8 +173,16 @@ cmd_start() {
 
     echo -e "${CLR_CYAN}[*] Starting Emittr v${VERSION}...${CLR_RESET}"
 
-    # 1. Initialize composite USB gadget
-    if [ -f "${INSTALL_DIR}/setup_gadget.py" ]; then
+    # 1. Initialize composite USB gadget. hid-combo.sh builds the two-interface
+    #    layout (keyboard and mouse as separate HID interfaces) and is idempotent:
+    #    setup_gadget.py's single interface with report IDs 1/2 is a valid USB
+    #    descriptor that Windows 11 never SET_CONFIGURATION's, so it leaves the
+    #    deck enumerated but dead.
+    if [ -f "${INSTALL_DIR}/hid-combo.sh" ]; then
+        echo -e "${CLR_DIM}[*] Initializing USB HID gadget (keyboard + mouse interfaces)...${CLR_RESET}"
+        sh "${INSTALL_DIR}/hid-combo.sh" >/dev/null 2>&1 || true
+        chmod 666 /dev/hidg* 2>/dev/null || true
+    elif [ -f "${INSTALL_DIR}/setup_gadget.py" ]; then
         echo -e "${CLR_DIM}[*] Initializing composite USB HID gadget...${CLR_RESET}"
         "${PY_BIN}" "${INSTALL_DIR}/setup_gadget.py" >/dev/null 2>&1 || true
         chmod 666 /dev/hidg* 2>/dev/null || true
@@ -201,6 +216,30 @@ cmd_start() {
 
         iptables -t nat -C OUTPUT -p tcp -o lo --dport 80 -j REDIRECT --to-port "${PORT}" 2>/dev/null || \
         iptables -t nat -A OUTPUT -p tcp -o lo --dport 80 -j REDIRECT --to-port "${PORT}" 2>/dev/null || true
+
+        # Optional lockdown: restrict the deck to loopback + the tunnel interface.
+        # Off by default because reaching the deck from a personal phone on the same
+        # Wi-Fi is a headline feature; set EMITTR_LOCKDOWN=1 (in emittr.env) when the
+        # phone joins a network you do not trust - an unauthenticated :8088 there is a
+        # hardware keyboard into whatever this phone is plugged into.
+        # Android's /system/bin/iptables is tried first: the chroot's iptables cannot
+        # load the xt match modules on some kernels ("No chain/target/match by that name").
+        if [ "${EMITTR_LOCKDOWN:-0}" = "1" ]; then
+            fw() {
+                nsenter -t 1 -m -- /system/bin/iptables "$@" 2>/dev/null && return 0
+                iptables "$@" 2>/dev/null
+            }
+            for iface in lo tailscale0 tun0; do
+                for p in "${PORT}" 80; do
+                    fw -C INPUT -i "${iface}" -p tcp --dport "$p" -j ACCEPT || \
+                    fw -I INPUT 1 -i "${iface}" -p tcp --dport "$p" -j ACCEPT || true
+                done
+            done
+            for p in "${PORT}" 80; do
+                fw -C INPUT -p tcp --dport "$p" -j DROP || \
+                fw -A INPUT -p tcp --dport "$p" -j DROP || true
+            done
+        fi
     fi
 
     # 4. Spawn server daemon
@@ -327,7 +366,9 @@ cmd_status() {
 
         echo -e "  USB Controller:   ${attached}"
         echo -e "  UDC State:        ${CLR_DIM}${udc_state}${CLR_RESET}"
-        echo -e "  HID Nodes:        ${CLR_DIM}${kbd_node} (Report ID 1: Kbd, ID 2: Mouse)${CLR_RESET}"
+        hid_nodes=$(ls /dev/hidg* 2>/dev/null | tr '\n' ' ')
+        [ -z "$hid_nodes" ] && hid_nodes="none"
+        echo -e "  HID Nodes:        ${CLR_DIM}${hid_nodes}(kbd + mouse interfaces)${CLR_RESET}"
         echo -e "  Typing State:     ${is_typing}"
     else
         echo -e "  Status:           ${CLR_RED}○ STOPPED${CLR_RESET}"

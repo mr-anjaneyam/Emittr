@@ -14,11 +14,13 @@ Provides:
 """
 
 import asyncio
+import glob
 import json
 import logging
 import os
 import select
 import socket
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -163,11 +165,66 @@ COMBOS: Dict[str, tuple] = {
 }
 
 HID_DEVICE_PATH = os.environ.get("EMITTR_HID_PATH", "/dev/hidg0")
+MOUSE_DEVICE_PATH = os.environ.get("EMITTR_MOUSE_PATH", "/dev/hidg1")
+
+# Identity the deck presents; hid-combo.sh enforces the same pair. Android's USB
+# HAL rewrites these on USB state changes and the resulting re-enumeration under a
+# cached "MTP" node on the host is what silently kills the keyboard.
+WANT_IDS = (os.environ.get("EMITTR_VID", "0x2a70").lower(),
+            os.environ.get("EMITTR_PID", "0x9011").lower())
+
+
+def _hidg_node_for_dev(dev_str: str) -> Optional[str]:
+    """Map a configfs hid function's 'major:minor' to its /dev/hidgN node."""
+    try:
+        maj, minr = (int(x) for x in dev_str.strip().split(":", 1))
+    except (ValueError, AttributeError):
+        return None
+    want = os.makedev(maj, minr)
+    for node in sorted(glob.glob("/dev/hidg*")):
+        try:
+            if os.stat(node).st_rdev == want:
+                return node
+        except OSError:
+            continue
+    return None
+
+
+def _resolve_hid_paths() -> tuple:
+    """Return (keyboard_node, mouse_node) by reading configfs.
+
+    This build ships keyboard and mouse as two separate USB HID interfaces, each
+    with its own /dev/hidgN and no report IDs. A single interface carrying both
+    collections (report ID 1 = keyboard, 2 = mouse) is a valid USB descriptor but
+    Windows 11 never sends SET_CONFIGURATION for it, so the host leaves the deck
+    dead. The keyboard function is the one advertising boot protocol (protocol=1).
+    """
+    kbd = mouse = None
+    funcs = []
+    for root in ("/config/usb_gadget", "/sys/kernel/config/usb_gadget"):
+        funcs.extend(sorted(glob.glob(f"{root}/*/functions/hid*")))
+    for func in funcs:
+        try:
+            dev = open(os.path.join(func, "dev")).read()
+            proto = open(os.path.join(func, "protocol")).read().strip()
+        except OSError:
+            continue
+        node = _hidg_node_for_dev(dev)
+        if not node:
+            continue
+        if proto == "1" and kbd is None:
+            kbd = node
+        elif mouse is None:
+            mouse = node
+    return kbd, mouse
 
 
 class HIDDevice:
-    def __init__(self, hid_path: str = HID_DEVICE_PATH):
-        self.hid_path = self._resolve_hid_path(hid_path)
+    def __init__(self, hid_path: str = HID_DEVICE_PATH,
+                 mouse_path: str = MOUSE_DEVICE_PATH):
+        auto_kbd, auto_mouse = _resolve_hid_paths()
+        self.hid_path = auto_kbd or self._resolve_hid_path(hid_path)
+        self.mouse_path = auto_mouse or self._resolve_hid_path(mouse_path)
         self.is_typing = False
         self.abort_requested = False
 
@@ -225,14 +282,14 @@ class HIDDevice:
             return None
 
     def write_kbd_report(self, mod: int, key: int) -> bool:
-        """Write 9-byte keyboard report: [Report_ID=1, mod, 0, key, 0, 0, 0, 0, 0]."""
+        """Write 8-byte boot keyboard report: [mod, 0, key, 0, 0, 0, 0, 0]."""
         fd = self._open_nonblock(self.hid_path)
         if fd is None:
             return False
         try:
             _, w, _ = select.select([], [fd], [], 0.05)
             if w:
-                os.write(fd, bytes([1, mod, 0, key, 0, 0, 0, 0, 0]))
+                os.write(fd, bytes([mod, 0, key, 0, 0, 0, 0, 0]))
                 return True
             return False
         except (BlockingIOError, OSError):
@@ -244,14 +301,14 @@ class HIDDevice:
                 pass
 
     def release_keys(self):
-        """Send keyboard null report (all keys released): Report ID 1."""
+        """Send keyboard null report (all keys released), 8 bytes."""
         fd = self._open_nonblock(self.hid_path)
         if fd is None:
             return
         try:
             _, w, _ = select.select([], [fd], [], 0.05)
             if w:
-                os.write(fd, bytes([1, 0, 0, 0, 0, 0, 0, 0, 0]))
+                os.write(fd, bytes(8))
         except Exception:
             pass
         finally:
@@ -261,14 +318,14 @@ class HIDDevice:
                 pass
 
     def release_mouse(self):
-        """Send mouse null report (all buttons & deltas zeroed): Report ID 2 (6 bytes)."""
-        fd = self._open_nonblock(self.hid_path)
+        """Send mouse null report on the mouse interface (all buttons & deltas zeroed)."""
+        fd = self._open_nonblock(self.mouse_path)
         if fd is None:
             return
         try:
             _, w, _ = select.select([], [fd], [], 0.05)
             if w:
-                os.write(fd, bytes([2, 0, 0, 0, 0, 0]))
+                os.write(fd, bytes(5))
         except Exception:
             pass
         finally:
@@ -293,10 +350,10 @@ class HIDDevice:
 
     def write_mouse_report(self, buttons: int, dx: int, dy: int, wheel: int = 0, pan: int = 0) -> bool:
         """
-        Write 6-byte mouse report: [Report_ID=2, buttons, dx, dy, wheel, pan].
+        Write 5-byte mouse report on the mouse interface: [buttons, dx, dy, wheel, pan].
         pan: AC Pan (Consumer Usage 0x0238) for native horizontal scrolling.
         """
-        fd = self._open_nonblock(self.hid_path)
+        fd = self._open_nonblock(self.mouse_path)
         if fd is None:
             return False
         try:
@@ -306,7 +363,7 @@ class HIDDevice:
             pan_c = max(-127, min(127, pan))   & 0xFF
             _, w, _ = select.select([], [fd], [], 0.05)
             if w:
-                os.write(fd, bytes([2, buttons & 0x1F, dx_c, dy_c, wh_c, pan_c]))
+                os.write(fd, bytes([buttons & 0x1F, dx_c, dy_c, wh_c, pan_c]))
                 return True
             return False
         except (BlockingIOError, OSError):
@@ -339,7 +396,26 @@ class HIDDevice:
         speed    = "unknown"
         udc_name = "unknown"
 
-        for p in Path("/sys/class/udc").glob("*"):
+        # Resolve the controller that actually matters: the one the gadget is bound
+        # to. Blindly taking the first glob entry reports usbip-vudc.0 (a host-tool
+        # stub) on phones that expose it, which reads as the wrong device state.
+        udc_root = Path("/sys/class/udc")
+        bound = ""
+        for gp in ("/config/usb_gadget/g1/UDC", "/sys/kernel/config/usb_gadget/g1/UDC"):
+            try:
+                bound = Path(gp).read_text().strip()
+                if bound:
+                    break
+            except Exception:
+                continue
+        candidates = []
+        if bound and (udc_root / bound).exists():
+            candidates = [udc_root / bound]
+        else:
+            candidates = [p for p in sorted(udc_root.glob("*"))
+                          if not p.name.startswith("usbip-vudc")] or list(udc_root.glob("*"))
+
+        for p in candidates:
             st = p / "state"
             if st.exists():
                 try:
@@ -385,20 +461,56 @@ STATIC_DIR = Path(__file__).parent / "static"
 
 
 def ensure_hid_gadget():
-    """Verify composite HID gadget is active. If missing or Android reverted to mass_storage, restore it."""
+    """Verify the two-interface HID gadget is live and rebuild it if the host or
+    Android dropped it.
+
+    Two things have to be true at once: the UDC is bound (an Android HAL revert
+    clears UDC while leaving the config links in place) and both /dev/hidgN nodes
+    resolve (the host may have re-enumerated and renumbered them). Checking only
+    the config symlink missed both cases and the deck died silently.
+    """
     gadget_dir = "/config/usb_gadget/g1"
     if not os.path.exists("/config/usb_gadget") and os.path.exists("/sys/kernel/config/usb_gadget"):
         gadget_dir = "/sys/kernel/config/usb_gadget/g1"
 
-    cfg_f1 = f"{gadget_dir}/configs/b.1/f1"
-    if not os.path.exists(cfg_f1) or not os.path.exists(hid.hid_path):
-        log.info("Detected missing or reverted HID endpoint. Initializing composite HID gadget...")
-        try:
+    kbd, mouse = _resolve_hid_paths()
+    if kbd:
+        hid.hid_path = kbd
+    if mouse:
+        hid.mouse_path = mouse
+
+    bound_udc = ""
+    try:
+        bound_udc = Path(f"{gadget_dir}/UDC").read_text().strip()
+    except Exception:
+        pass
+
+    # The Android HAL rewrites idVendor/idProduct on USB state changes; a new id
+    # re-enumerates the deck under a cached "MTP" node on the host and the
+    # keyboard stops arriving. Enforce the pair the host has been proven to accept.
+    try:
+        ids = (Path(f"{gadget_dir}/idVendor").read_text().strip().lower(),
+               Path(f"{gadget_dir}/idProduct").read_text().strip().lower())
+    except Exception:
+        ids = ("", "")
+    ids_ok = ids == WANT_IDS
+
+    if bound_udc and ids_ok and os.path.exists(hid.hid_path) and os.path.exists(hid.mouse_path):
+        return
+
+    log.info("HID gadget missing, reverted or re-identified (udc=%r ids=%s kbd=%s mouse=%s) - rebuilding...",
+             bound_udc, "%s:%s" % ids, os.path.exists(hid.hid_path), os.path.exists(hid.mouse_path))
+    script = Path(__file__).parent / "hid-combo.sh"
+    try:
+        if script.exists():
+            subprocess.run(["sh", str(script)], check=False, timeout=90,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
             import setup_gadget
             setup_gadget.init_gadget()
-            hid.hid_path = hid._resolve_hid_path(HID_DEVICE_PATH)
-        except Exception as e:
-            log.error(f"Failed to restore gadget: {e}")
+        hid.hid_path, hid.mouse_path = _resolve_hid_paths()
+    except Exception as e:
+        log.error(f"Failed to restore gadget: {e}")
 
 
 async def lifespan(application: "FastAPI"):
@@ -950,4 +1062,4 @@ if __name__ == "__main__":
             reload=False,
             access_log=False,
         )
-
+
