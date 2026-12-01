@@ -71,6 +71,12 @@ def get_hardware_udc() -> Optional[str]:
         udc_dir = Path("/sys/class/udc")
         if udc_dir.exists():
             controllers = [p.name for p in udc_dir.iterdir() if not p.name.startswith(".")]
+            # Skip virtual/soft controllers: usbip-vudc* and dummy_udc* are host-tool
+            # stubs, never the phone's real OTG controller, and are usually EBUSY.
+            real = [c for c in controllers
+                    if not c.startswith(("usbip-vudc", "dummy_udc", "net2280"))]
+            if real:
+                return sorted(real)[0]
             if controllers:
                 return controllers[0]
     except Exception:
